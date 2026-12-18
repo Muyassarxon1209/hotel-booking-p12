@@ -109,3 +109,10 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"): 
 - Software transactional memory: there is no shared state to compose. Rejected.
 - Kept: one bounded queue with a worker, because it is the simplest shape with a limit for one fire-and-forget stage.
 - It still cannot survive the process being killed; the transactional outbox (P17) fixes that.
+
+# P11 design notes
+
+- Step 1: the test sends Maya's booking twice with `Idempotency-Key: k-7f3a` and asserts two 201s with identical bodies and one reservation. On the P10 app the retry got `409 Unavailable`: P09's rule sees R7 taken, by Maya.
+- Step 4: a duplicate-key error (SQLSTATE 23505 on idempotency_keys) no longer means "something failed". It means "this request has been seen", so the app reads the row stored under the key and answers with that booking.
+- Step 5: the same key with a different body is a client bug, so the app answers `422 IdempotencyKeyReused` instead of guessing.
+- The key is claimed in the booking's own transaction. A refused booking (409) rolls back and leaves no key behind.

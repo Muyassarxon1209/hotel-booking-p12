@@ -1,22 +1,23 @@
 # test_api.py
 """The API tests: HTTP in, HTTP out, with the reservations in a list. P09 adds two concurrency tests,
-P10 three queue tests.
+P10 three queue tests, P11 four safe-retry tests.
 
 Run them with the other tests from the hotel-booking folder:  python -m unittest -v
 """
 import threading
 import time
 import unittest
-from contextlib import contextmanager
 from datetime import date
 
 from fastapi.testclient import TestClient
 
-from hotel_booking.api import Stats, create_app
+from hotel_booking.api import CountingReservationStore, Stats, create_app
+from hotel_booking.api_cache import AvailabilityCache, InMemoryKeyValueStore
+from hotel_booking.api_retry import with_backoff
 from hotel_booking.notifications import Confirmation
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingService, DateRange, Guest, OverlapRejected, Reservation
-from hotel_booking.reservations.internal import InMemoryReservationStore
+from hotel_booking.reservations.internal import InMemoryIdempotencyStore, InMemoryReservationStore
 from hotel_booking.rooms import Room
 
 R7 = Room("R7", "Standard")
@@ -27,15 +28,19 @@ OMAR = {"guestName": "Omar", "guestEmail": "omar@example.com", "room": "R7", "ch
 
 
 def new_app(slow_step_seconds: float = 0):
-    """The web app with the in-memory store, and the store itself so a test can look inside it."""
+    """One app over one list store, so a test can look at the store afterwards."""
     store = InMemoryReservationStore()
-    service = BookingService([R7, R8], store, EmailNotificationSender(), slow_step_seconds=slow_step_seconds)
+    keys = InMemoryIdempotencyStore()  # one store for the whole test, as one table serves a whole run
+    stats = Stats()
+    rooms = [R7, R8]
 
-    @contextmanager
-    def unit_of_work():
-        yield service  # a list in memory has nothing to save at the end of a request
+    def unit_of_work(work):
+        # A list in memory has nothing to save at the end of a request, and nothing to roll back.
+        return work(BookingService(rooms, CountingReservationStore(store, stats), EmailNotificationSender(),
+                                   slow_step_seconds=slow_step_seconds), keys)
 
-    return create_app([R7, R8], unit_of_work, Stats()), store
+    app = create_app(rooms, unit_of_work, stats, AvailabilityCache(InMemoryKeyValueStore()))
+    return app, store
 
 
 def new_client() -> TestClient:
@@ -162,6 +167,82 @@ class QueuedNotificationTests(unittest.TestCase):
         self.assertEqual(10, counts.completed)
         self.assertEqual(0, counts.queued)
         self.assertEqual(10, slow.sent)
+
+
+class SafeRetryTests(unittest.TestCase):
+    """P11: a booking that is sent twice is made once, and a retry loop knows when to stop."""
+
+    @staticmethod
+    def _book(client: TestClient, key: str, body: dict):
+        """A POST carrying an Idempotency-Key header, as a retry would send it."""
+        return client.post("/reservations", json=body, headers={"Idempotency-Key": key})
+
+    def test_the_same_key_twice_makes_one_booking_and_returns_the_same_id(self) -> None:
+        app, store = new_app()
+        client = TestClient(app)
+
+        first = self._book(client, "k-7f3a", MAYA)
+        retry = self._book(client, "k-7f3a", MAYA)
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, retry.status_code)
+        self.assertEqual(first.content, retry.content)
+        self.assertEqual(1, store.count(), "the retry did not book again")
+
+    def test_the_same_key_for_a_different_request_is_refused_with_422(self) -> None:
+        app, store = new_app()
+        client = TestClient(app)
+        self._book(client, "k-7f3a", MAYA)
+
+        reused = self._book(client, "k-7f3a", dict(MAYA, room="R8"))
+
+        self.assertEqual(422, reused.status_code)
+        self.assertEqual("IdempotencyKeyReused", reused.json()["title"])
+        self.assertEqual(1, store.count(), "and nothing was booked for it")
+
+    def test_two_different_keys_make_two_bookings(self) -> None:
+        app, store = new_app()
+        client = TestClient(app)
+
+        maya = self._book(client, "k-maya", MAYA)
+        omar = self._book(client, "k-omar", dict(OMAR, room="R8"))
+
+        self.assertEqual((201, 201), (maya.status_code, omar.status_code))
+        self.assertEqual(2, store.count())
+
+    def test_the_retry_helper_stops_at_its_deadline(self) -> None:
+        attempts = 0
+        slept = 0
+        clock = 0
+        attempt_ms = 0  # how long one attempt takes to fail
+
+        def operation() -> str:
+            nonlocal attempts, clock
+            attempts += 1
+            clock += attempt_ms
+            raise RuntimeError("the server never answered")
+
+        def sleep(ms: int) -> None:
+            nonlocal slept, clock
+            slept += ms
+            clock += ms
+
+        # Always fails, so only the deadline can end this. The waits are fixed at the ceiling and
+        # the sleeping is counted rather than done, so the test is fast and its result is exact.
+        with self.assertRaises(RuntimeError) as failure:
+            with_backoff(operation, deadline_ms=1000, wait=lambda ceiling: ceiling, sleep=sleep, now=lambda: clock)
+
+        self.assertEqual("the server never answered", str(failure.exception))
+        self.assertEqual(4, attempts, "waits of 100, 200, 400 fit in 1000 ms; the 800 after the fourth does not")
+        self.assertEqual(700, slept, "100 + 200 + 400, and then it stopped")
+
+        # Now each attempt takes 300 ms to fail: the clock counts the attempts as well as the waits.
+        attempts, slept, clock, attempt_ms = 0, 0, 0, 300
+        with self.assertRaises(RuntimeError):
+            with_backoff(operation, deadline_ms=1000, wait=lambda ceiling: ceiling, sleep=sleep, now=lambda: clock)
+
+        self.assertEqual(3, attempts, "ends at 300, 700, 1200; at 1200 the 400 ms wait would pass 1000 ms")
+        self.assertEqual(300, slept, "100 + 200, and then it stopped")
 
 
 if __name__ == "__main__":
