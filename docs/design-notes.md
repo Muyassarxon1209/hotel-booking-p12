@@ -116,3 +116,9 @@ Rule 1 failed ("Reservations uses only the public contracts of other modules"): 
 - Step 4: a duplicate-key error (SQLSTATE 23505 on idempotency_keys) no longer means "something failed". It means "this request has been seen", so the app reads the row stored under the key and answers with that booking.
 - Step 5: the same key with a different body is a client bug, so the app answers `422 IdempotencyKeyReused` instead of guessing.
 - The key is claimed in the booking's own transaction. A refused booking (409) rolls back and leaves no key behind.
+
+# P12 design notes
+
+- Step 3: the refresh said 404 because the booking was committed on the primary, and the page read the replica, which had not replayed it yet (replay paused to make the moment last).
+- Step 4: a write sets a cookie with its time; for 5 seconds that client's reads go to the primary, everybody else's to the replica. The promise is per device, not per person.
+- Step 5: a stopped replica costs the app nothing (reads fall back, bookings never needed it). Making every commit wait for the replica turns a stopped replica into bookings that hang and are then saved without an answer.

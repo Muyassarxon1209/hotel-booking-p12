@@ -16,11 +16,12 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Body, FastAPI, Header
+from fastapi import Body, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import ReadAnswer, ReadWork, ReadYourWrites, answered, READ_FROM_HEADER
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (
     BookingResult,
@@ -156,6 +157,8 @@ def to_http(result: BookingResult) -> JSONResponse:
 def create_app(
     rooms: list[Room],
     unit_of_work: UnitOfWork,
+    reads: ReadWork,
+    own_writes: ReadYourWrites,
     stats: Stats,
     cache: AvailabilityCache,
     notification_counts: Callable[[], NotificationCounts] | None = None,
@@ -189,6 +192,7 @@ def create_app(
 
     @app.get("/rooms/availability")
     def find_free_rooms(
+        request: Request,
         checkIn: str = "",
         checkOut: str = "",
         limit: str = "20",
@@ -220,15 +224,18 @@ def create_app(
         stats.add("searches")
 
         numbers = cache.get(checkIn, checkOut)
+        from_database: ReadAnswer | None = None
         if numbers is None:
             stats.add("cacheMisses")
             found: list[str] = []
 
-            def search(service: BookingService, keys: IdempotencyStore) -> Response:
+            def search(service: BookingService) -> Response:
                 found.extend(room.number for room in service.find_free_rooms(stay))
                 return Response(status_code=200)
 
-            unit_of_work(search)
+            # P12: a search that misses the cache is a read that may be a moment old: the replica
+            # answers it, unless this guest has just written (then the router says primary).
+            from_database = reads(own_writes.choose(request), search)
             numbers = found
             cache.put(checkIn, checkOut, numbers)
         else:
@@ -244,7 +251,7 @@ def create_app(
 
         page = rest[:int(limit)]
 
-        return JSONResponse(
+        response = JSONResponse(
             {
                 "checkIn": checkIn,
                 "checkOut": checkOut,
@@ -255,6 +262,23 @@ def create_app(
                 "next": page[-1].number if len(rest) > len(page) else None,
             }
         )
+        if from_database is not None:  # a search that Redis answered has no header
+            response.headers[READ_FROM_HEADER] = from_database.read_from.value
+        return response
+
+    # P12: one reservation - the guest's booking page. It reads the replica, except for a guest who
+    # has just written: she reads the primary, which certainly has her booking.
+    @app.get("/reservations/{reservation_id}")
+    def read_reservation(request: Request, reservation_id: str) -> Response:
+        def find(service: BookingService) -> Response:
+            found = service.find_reservation(reservation_id)
+            if found is None:
+                return problem(404, "NotFound", f"There is no reservation {reservation_id}.")
+            return JSONResponse({"id": found.id, "room": found.room.number,
+                                 "checkIn": found.stay.check_in.isoformat(),
+                                 "checkOut": found.stay.check_out.isoformat(), "status": found.status.value})
+
+        return answered(reads(own_writes.choose(request), find))
 
     @app.post("/reservations")
     def reserve(body: Any = Body(None), idempotency_key: str | None = Header(default=None)) -> Response:
@@ -315,6 +339,7 @@ def create_app(
         answer = unit_of_work(book)
         if answer.status_code == 201:
             cache.invalidate()  # after the unit of work: the booking is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: her next reads go to the primary for a while
         return answer
 
     @app.delete("/reservations/{reservation_id}")
@@ -332,6 +357,7 @@ def create_app(
         answer = unit_of_work(cancel_it)
         if answer.status_code == 204:
             cache.invalidate()
+            own_writes.remember(answer)  # a cancel is a write too
         return answer
 
     return app
